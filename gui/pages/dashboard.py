@@ -222,6 +222,66 @@ class AccountCard(Card):
         self.kv2_val.setText(fmt_ts(run["start"]) + (" · 待关注" if special else (" ✓" if result["ok"] else " ✗")))
 
 
+class _RunShutdownDialog(SheetDialog):
+    """运行中改「关机」开关：选择改动是否作用于本轮。
+
+    默认「仅下次生效」与旧行为一致（本轮按启动时的快照收尾）；「本轮也生效」
+    写一次性覆盖文件，master.ps1 收尾时读取。取消 = 什么都不改（开关拨回原位置），
+    遮罩点击/窗口失焦同样按取消处理，绝不静默改动本轮行为。
+    """
+
+    USE_NEXT = "next"
+    USE_CURRENT = "current"
+    CANCEL = "cancel"
+
+    def __init__(self, parent, batch_label, enabling):
+        super().__init__(
+            parent, title="本轮正在运行",
+            subtitle="%s 已开始运行：关机开关的改动默认只影响下一次运行" % batch_label,
+            size=(540, 300))
+        self.choice = self.CANCEL
+        if enabling:
+            message = ("本轮启动时这个时间点的关机是关闭的，结束后不会关机。\n\n"
+                       "要让本轮结束后也关机，选「本轮关机」；只想改下一次，"
+                       "选「仅下次生效」。")
+            current_text = "本轮关机"
+        else:
+            message = ("本轮启动时这个时间点的关机是开启的，结束后会关机。\n\n"
+                       "要让本轮结束后也不关机，选「本轮不关机」；只想改下一次，"
+                       "选「仅下次生效」。")
+            current_text = "本轮不关机"
+        body = _label(message, size=theme.FS_BODY, color="TEXT_2")
+        body.setWordWrap(True)
+        self.body.addWidget(body)
+        self.body.addStretch(1)
+        bar = QHBoxLayout()
+        bar.setSpacing(10)
+        bar.addStretch(1)
+        cancel_btn = style_button(PushButton("取消"))
+        next_btn = style_button(PushButton("仅下次生效"))
+        current_btn = style_primary_button(PrimaryPushButton(current_text))
+        for btn in (cancel_btn, next_btn, current_btn):
+            bar.addWidget(btn)
+        self.body.addLayout(bar)
+        cancel_btn.clicked.connect(self._cancel)
+        next_btn.clicked.connect(lambda: self._choose(self.USE_NEXT))
+        current_btn.clicked.connect(lambda: self._choose(self.USE_CURRENT))
+
+    def _cancel(self):
+        self.choice = self.CANCEL
+        self.reject()
+
+    def _choose(self, choice):
+        self.choice = choice
+        self.accept()
+
+    def exec_choice(self):
+        """模态询问，返回 USE_CURRENT / USE_NEXT / CANCEL。"""
+        self.exec()
+        self.deleteLater()
+        return self.choice
+
+
 class _ScheduleCardBase(Card):
     """排班卡片基类：时间行的增删改 + 计划任务同步，挂机班次与收菜计划共用。
 
@@ -249,6 +309,7 @@ class _ScheduleCardBase(Card):
     APPLY_FAIL_TITLE = "配置已保存，但计划任务未更新"
     COLLECT = False              # 同步哪个计划任务（传给 worker）
     BATCH_LABEL = True           # 提示条用「16点」还是原始 HH:MM
+    RUN_MODE = "farm"            # 与 master.ps1 的 $runMode 对应（挂机 farm / 收菜 collect）
 
     def __init__(self, cfg):
         super().__init__(self.CARD_TITLE)
@@ -256,6 +317,8 @@ class _ScheduleCardBase(Card):
         self.scheduler_info = None
         self._row_widgets = []
         self._edits = {}
+        self._run_state = None      # 本轮运行快照（刷新时统一读一次，避免每行查进程）
+        self._run_override = None   # 本轮关机覆盖（同上）
         self._apply_worker = None   # 计划任务同步的后台线程（改完行立即生效）
         self._apply_pending = False  # 同步期间又改过配置：结束后再同步一次
 
@@ -348,7 +411,7 @@ class _ScheduleCardBase(Card):
         shutdown_sw = set_switch_checked_gray(SwitchButton(), "关机")
         shutdown_sw.setFixedWidth(72)
         shutdown_sw.setChecked(bool(entry.get("shutdown", False)))
-        shutdown_sw.setToolTip(self.SHUTDOWN_TIP)
+        shutdown_sw.setToolTip(self._shutdown_tip(entry))
         extra = self._make_trailing_cell(entry)
         del_btn = style_button(PushButton("删除"), "danger", small=True)
         del_btn.setFixedWidth(50)
@@ -373,6 +436,9 @@ class _ScheduleCardBase(Card):
 
     def refresh_from_cfg(self):
         """从 cfg 重建时间行（不改动文件）。"""
+        # 本轮快照/覆盖统一读一次：每行 tooltip 要用，逐行查进程没必要
+        self._run_state = runner.run_state()
+        self._run_override = runner.shutdown_override() if self._run_state else None
         self._clear_rows()
         for entry in self._entries():
             self._make_row(entry)
@@ -482,7 +548,15 @@ class _ScheduleCardBase(Card):
         self.refresh_from_cfg()
 
     def _on_shutdown(self, entry, checked):
-        """某时间点「关机」开关：立即保存（关机不入任务触发，无需同步计划任务）。"""
+        """某时间点「关机」开关：立即保存（关机不入任务触发，无需同步计划任务）。
+
+        本轮正在跑、且改的就是本轮对应的时间点时，先问一句「是否对本轮生效」：
+        默认只影响下次运行；选本轮则写一次性覆盖，master 收尾时读取。取消 =
+        这次改动作废，开关拨回原位置。
+        """
+        if not self._ask_run_effect(entry, checked):
+            self.refresh_from_cfg()   # 放弃改动：按配置重建行，开关回到原位置
+            return
         entry["shutdown"] = bool(checked)
         appconfig.save(self.cfg)
         InfoBar.success(
@@ -492,6 +566,67 @@ class _ScheduleCardBase(Card):
             parent=self.window(), position=InfoBarPosition.TOP_RIGHT,
             duration=2500)
         self.refresh_from_cfg()
+
+    def _current_run_entry(self, entry):
+        """entry 是不是「本轮正在跑的那个时间点」：是则返回运行快照，否则 None。
+
+        手动运行（立即运行 / 单号 / 切号 / 手动收菜）带 -NoShutdown，永不关机，
+        不提供本轮选项；模式不同（挂机 vs 收菜）也各管各的开关。
+        """
+        state = runner.run_state()
+        if (not state or state.get("manual")
+                or str(state.get("mode") or "") != self.RUN_MODE
+                or str(state.get("time") or "").strip() != str(entry.get("time") or "").strip()):
+            return None
+        return state
+
+    def _shutdown_tip(self, entry):
+        """关机开关提示：本轮被运行中修改过时补一行，避免设置被遗忘。"""
+        tip = self.SHUTDOWN_TIP
+        state, override = self._run_state, self._run_override
+        if not state or not override:
+            return tip
+        if (str(override.get("mode") or "") != self.RUN_MODE
+                or str(override.get("time") or "").strip() != str(entry.get("time") or "").strip()
+                or str(override.get("run_start") or "") != str(state.get("started") or "")):
+            return tip
+        return tip + "\n本轮：%s（运行中修改，收尾时生效）" % (
+            "关机" if override.get("shutdown") else "不关机")
+
+    def _ask_run_effect(self, entry, checked):
+        """运行中改本轮开关：问是否让改动对本轮生效。
+
+        返回 True 表示继续按新值保存；False 表示放弃这次改动（开关拨回原位置）。
+        """
+        state = self._current_run_entry(entry)
+        if state is None:
+            return True
+        dialog = _RunShutdownDialog(self.window(), self._entry_label(entry), checked)
+        choice = dialog.exec_choice()
+        if choice == _RunShutdownDialog.CANCEL:
+            return False
+        if choice == _RunShutdownDialog.USE_NEXT:
+            try:
+                runner.clear_shutdown_override()
+            except OSError as exc:
+                InfoBar.warning("未能还原本轮设置", str(exc), parent=self.window(),
+                                position=InfoBarPosition.TOP_RIGHT, duration=6000)
+            return True
+        try:
+            if runner.run_state() is None:
+                raise OSError("本轮已进入收尾")
+            runner.set_shutdown_override(state, checked)
+        except (OSError, TypeError, ValueError) as exc:
+            # 覆盖没写成功就只剩「下次生效」，必须说清楚，不能让用户以为本轮已改
+            InfoBar.warning("本次修改只对下次运行生效", "本轮来不及应用：%s" % exc,
+                            parent=self.window(), position=InfoBarPosition.TOP_RIGHT,
+                            duration=6000)
+            return True
+        InfoBar.success(
+            "本轮结束%s关机" % ("会" if checked else "不"),
+            "收尾时按这个设置执行；60 秒倒计时开始后再改就来不及了，只能用 shutdown /a 取消",
+            parent=self.window(), position=InfoBarPosition.TOP_RIGHT, duration=6000)
+        return True
 
     def _on_delete(self, entry):
         if not self._prepare_trigger_change():
@@ -629,7 +764,8 @@ class ScheduleCard(_ScheduleCardBase):
                   "全部关闭时计划任务整体禁用。")
     SHUTDOWN_TIP = ("开启：该时间点运行结束后 60 秒自动关机（无需确认）。\n"
                     "失败也关机：失败通知先推送到手机，发完即关机。\n"
-                    "手动点「立即运行」不受此开关影响，永不关机。")
+                    "手动点「立即运行」不受此开关影响，永不关机。\n"
+                    "运行中改这个开关会问：只改下次，还是连本轮一起改。")
     DELETE_TIP = "删除该时间点，计划任务中的对应触发立即移除。"
 
     def _add_leading_cells(self, row, entry):
@@ -744,6 +880,7 @@ class CollectScheduleCard(_ScheduleCardBase):
     CARD_TITLE = "收菜计划"
     COLLECT = True
     BATCH_LABEL = False
+    RUN_MODE = "collect"
     COLUMNS = (("时间", 68), ("启用", 72), ("关机", 72), ("操作", 50))
     ADD_TIP = ("新增一个收菜时间点（HH:MM），到点自动收一轮基建。\n"
                "建议按基建产出周期隔 6~8 小时设置；新时间立即写入计划任务。")
@@ -755,7 +892,8 @@ class CollectScheduleCard(_ScheduleCardBase):
                   "全部关闭时不创建收菜计划任务。")
     SHUTDOWN_TIP = ("开启：该时间点定时收菜结束后 60 秒自动关机（无需确认）。\n"
                     "失败也关机：失败通知先推送到手机，发完即关机。\n"
-                    "手动点「基建收菜」按钮不受影响，永不关机。")
+                    "手动点「基建收菜」按钮不受影响，永不关机。\n"
+                    "运行中改这个开关会问：只改下次，还是连本轮一起改。")
     DELETE_TIP = "删除该时间点，收菜计划任务中的对应触发立即移除。"
     ENABLE_TITLE = "已{verb} {label} 收菜"
     ENABLE_HINT = "配置已保存，正在同步收菜计划任务"

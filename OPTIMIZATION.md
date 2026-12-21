@@ -101,6 +101,69 @@ CryptUnprotectData（ctypes，无新依赖），密码存为 `dpapi:<base64>`；
 
 ---
 
+### 3.5 MAA 原地打转骗过超时判定，整轮无法收尾
+
+**现象（2026-11-24 04:00 班）**：号1「源」、号2「秋雨」各 16 分钟正常完成；号3「A」在
+04:36 开始基建换班，04:42:59 起 MuMu 的截图/输入通道卡死（画面不再更新、点击不生效），
+MAA 连续执行 5 次 `action: Stop` 后重新进基建，卡在"点右上角基建入口"上，`exec_times`
+一路涨到 **15127 次**（09:24）。整轮从 04:34 卡到 09:26 共约 4 小时 50 分：模拟器没关、
+电脑没关机、运行历史没写、`master.lock` 一直被占，10:00 收菜与 16:00 班次都会被挡掉。
+04:50:18 MuMu 虚拟电源触发 Android 软重启（`powerbtnd_started`），游戏被 `passiveCloseApp`
+关掉、前台变成 Lawnchair 桌面，但截图通道没恢复，MAA 继续对着同一帧空转。
+
+**原因**：`Wait-MAADone` 判"有进展"的依据是日志里出现新的 `SubTask/TaskChain` 回调；
+死循环每秒都在写 `SubTaskStart/SubTaskCompleted`，`LastActivity` 每秒刷新，而 MAA 进程
+又一直活着（`deadCount=0`），"180 秒无进展"两个条件同时不成立，永远等不到超时。
+更深一层：MAA 的截图接口在画面冻结后仍以 4ms 返回**同一张旧帧**，MAA 无从分辨，
+它的 `Entry` 任务 `max_times` 是 2147483647，无限重试属于"正常行为"。
+关模拟器与关机又都排在整轮跑完之后，卡住就一个都到不了。
+
+**建议**：不依赖"日志有没有输出"，改看 MAA 自己的 `exec_times` 累计次数；再补单账号
+硬上限与整轮总时长上限，保证收尾一定执行。
+
+**验收**：`tests/test_master_maa.py::MaaRepeatGuardTest` 6 项——点击类 200 次判失败、
+199 次不误判、加载等待类 500 次不误判、700 次判失败、硬上限触发、硬上限不抢占正常完成。
+
+**结论（2026-11-24）**：已采用。`Read-MaaLogProgress` 解析 `exec_times`，按 `action` 分类
+（`DoNothing`/`JustReturn` 算等待、其余算点击）——点击类 200 次、等待类 600 次即返回
+`repeat`。分类必须看 `action` 而不是任务名：`PRTS1`（战斗开始检测）是每 5 秒一次的
+`DoNothing` 轮询，正常峰值 90 次，按点击类的 200 次会误伤。`Wait-MAADone` 增加单账号
+硬上限（默认 45 分钟，且不小于「无进展超时」的 2 倍，避免用户调大 `maa_min` 后被硬上限
+提前切断）返回 `hard-timeout`。两种状态都按失败处理（`RetryAllowed` 为真），进入失败号
+重试，重试后仍失败则推送通知并按班次关机。另加**整轮总时长上限**（`$maaRoundLimitSec`，
+默认 180 分钟）：到点后首跑不再启动新账号、重试直接跳过剩余号（保留首跑失败原因），
+然后按班次收尾——把"4 号 × 2 轮 × 45 分钟 = 最坏 6 小时"压到 3 小时以内。阈值可用
+`config.timeouts.maa_repeat_max` / `maa_repeat_wait_max` / `maa_hard_max_min` /
+`round_max_min` 覆盖。
+**无法保证的部分**：MuMu 内部为什么会卡死（Android 侧未留 logcat/tombstone）无法确诊，
+脚本只能保证"卡住后能收口"，不能预防卡死本身。
+
+### 3.6 MAA 进程中断被判「结果待确认」，不自动重跑
+
+**现象（2026-11-26 10:00 收菜）**：号1「源」的 MAA 跑了 2.5 分钟后返回 `interrupted`，
+被记为 `unknown`（结果待确认）：不进入失败重试，只推送一条「为避免重复操作，本账号
+不自动重跑」，汇总里 `Failed: 0`；其余 3 个号正常，用户只能手动补跑（12:28 补跑成功）。
+此前 11-22 的「A」「B 服」、11-23 的「秋雨」同样只标了待确认、没有自动重跑。
+
+**原因**：旧策略担心中断前已执行过部分任务、重跑等于重复操作，所以把 `log-error` /
+`interrupted` 单列为 `unknown` 并令 `RetryAllowed` 为假；通知、汇总、弹窗、历史、关机
+原因里各有一套「待确认」分支。
+
+**决定（2026-11-26，用户）**：取消「结果待确认」——只要被打断就重试，不用管是否重复
+（接受中断前已跑过部分任务时重跑带来的重复操作）。
+
+**结论（2026-11-26）**：已采用。`New-AccountResult` 去掉 `-Unknown`，结果只剩
+`success` / `warning` / `failed`，不成功即可重试；`interrupted`、`log-error` 与其它失败
+一样走整轮结束后的失败号重试（翻身推「重试成功」并带首跑死因，仍失败推「重试后仍
+失败」）。主控汇总、通知、弹窗、关机原因里的待确认分支全部移除，失败原因改为
+「MAA 进程中断」「MAA 完成后日志不可读」。运行历史 JSON 的 `unknown` 字段保留（新记录
+恒为 0），旧记录在控制台里的展示不变；`master_maa.ps1` 的 `interrupted` 判定本身未改。
+**验收**：`tests/test_master_entry.py`（中断后重跑、按失败/重试成功推送、弹窗标失败、
+全程无「待确认」）、`tests/test_master_pipeline.py::test_every_maa_failure_is_eligible_for_retry`
+（任何 MAA 失败状态都可重试，防止再出现不重试的特例）、
+`tests/test_run_outcomes.py::test_serialized_history_counts_interruption_as_retryable_failure`。
+GUI 运行时全量 554 项通过（改动前基线 551 项全绿）。
+
 ## 四、环境事故记录（2026-11-03，避免重复踩）
 
 ### 4.1 现象
@@ -138,7 +201,7 @@ Get-Process | Where-Object { $_.ProcessName -like "*MuMu*" }
 
 ### 4.5 教训
 
-**不要用 AI 工具直接执行会启动模拟器的脚本**（`master.ps1`、`启动挂机.bat`）。需要真机验证时，由人在正常桌面环境启动，AI 只读日志和运行历史。
+**不要用 AI 工具直接执行会启动模拟器的脚本**（`master.ps1`）。需要真机验证时，由人在控制台手动启动，AI 只读日志和运行历史。
 
 ### 4.6 本次会话动过的系统设置
 

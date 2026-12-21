@@ -16,6 +16,8 @@ from pages.dashboard import LastRunStrip
 
 
 class RunOutcomeTest(unittest.TestCase):
+    """新记录只有 success / warning / failed。status='unknown'（结果待确认）自 2026-11-26
+    起不再产生（被打断一律按失败重试），下面用到它的用例只验证旧记录的展示兼容。"""
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
@@ -71,7 +73,8 @@ class RunOutcomeTest(unittest.TestCase):
                 page.deleteLater()
                 self.app.processEvents()
 
-    def test_serialized_history_preserves_distinct_outcomes(self):
+    def test_serialized_history_counts_interruption_as_retryable_failure(self):
+        # 2026-11-26 起「结果待确认」取消：被打断的号按失败落历史，且 retry_allowed 为真
         with tempfile.TemporaryDirectory() as tmp:
             run_ps(self, Path(tmp), ['scripts/master_pipeline.ps1', 'scripts/master_history.ps1'], r'''
 $runHistoryDir = Join-Path $scriptDir 'history'
@@ -79,13 +82,15 @@ $runStamp = '20261118_040000'; $runStartTs = '2026-11-18 04:00:00'
 $totalSw = [Diagnostics.Stopwatch]::StartNew()
 $results = @(
     (New-AccountResult 'one' $totalSw $true -Warning '槽位回拉失败'),
-    (New-AccountResult 'two' $totalSw $false 'MAA 运行' '日志不可读' -Unknown)
+    (New-AccountResult 'two' $totalSw $false 'MAA 运行' 'MAA 进程中断' $true)
 )
 Save-RunHistory $null
 @{ok=$true} | ConvertTo-Json
 ''')
             data = json.loads((Path(tmp) / 'history/run_20261118_040000.json').read_text(encoding='utf-8'))
-            self.assertEqual((data['passed'], data['failed'], data['warned'], data['unknown']), (1, 0, 1, 1))
+            self.assertEqual((data['passed'], data['failed'], data['warned'], data['unknown']), (1, 1, 1, 0))
             self.assertEqual(data['accounts'][0]['status'], 'warning')
-            self.assertEqual(data['accounts'][1]['status'], 'unknown')
-            self.assertFalse(any(a['retry_allowed'] for a in data['accounts']))
+            self.assertEqual([a['retry_allowed'] for a in data['accounts']], [False, True])
+            two = data['accounts'][1]
+            self.assertEqual((two['status'], two['retried']), ('failed', True))
+            self.assertEqual(two['reason'], '重试后仍失败：MAA 进程中断')

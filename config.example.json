@@ -11,7 +11,11 @@
     "timeouts": {
         "maa_min": 3,
         "launch_wait_sec": 120,
-        "game_update_min": 90
+        "game_update_min": 90,
+        "maa_repeat_max": 200,
+        "maa_repeat_wait_max": 600,
+        "maa_hard_max_min": 45,
+        "round_max_min": 180
     },
     "accounts": [],
     "behavior": {

@@ -7,10 +7,12 @@ GUI 手动启动时传 -NoShutdown：手动运行不触发自动关机（无论�
 （失败时通知先推送到手机，发完即关机）。
 """
 import json
+import os
 import subprocess
 import ctypes
 from contextlib import contextmanager
 from ctypes import wintypes
+from datetime import datetime
 from pathlib import Path
 
 from core import proc
@@ -20,6 +22,9 @@ from core.util import CREATE_NO_WINDOW, pwsh_exe
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
 LOCK_FILE = _PROJECT_ROOT / "scripts" / "master.lock"
 SCRIPT_DIR = _PROJECT_ROOT / "scripts"
+# 本轮运行快照（master.ps1 启动时写、收尾时删）与「运行中改关机开关」的一次性覆盖
+RUN_STATE_FILE = SCRIPT_DIR / "run_state.json"
+SHUTDOWN_OVERRIDE_FILE = SCRIPT_DIR / "shutdown_override.json"
 
 # 锁文件里的 PID 必须是 powershell 才算挂机在跑：master.ps1 异常退出后 PID
 # 被无关进程复用时，不能把别的进程误判成挂机（更不能 taskkill 它的进程树）
@@ -130,6 +135,65 @@ def clear_stale_lock():
     except OSError:
         return None
     return pid
+
+
+def run_state():
+    """本轮运行快照（master.ps1 启动时写）：不是活着的本轮返回 None。
+
+    判断只依赖快照里的 PID 与进程名：master 在推送通知前就释放了 master.lock，
+    若强行要求锁在，会漏掉收尾前那段时间的「本轮生效」选择。上一轮遗留的快照
+    因 PID 不存活而失效；锁属于别的 PID 时也判为过期（双保险）。
+    """
+    try:
+        # utf-8-sig：master 用 Set-Content -Encoding UTF8 写，PS 5.1 会带 BOM
+        state = json.loads(RUN_STATE_FILE.read_text(encoding="utf-8-sig"))
+        pid = int(state.get("pid") or 0)
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
+    if not isinstance(state, dict) or pid <= 0 or not _pid_is_master(pid):
+        return None
+    lock_pid, _ = lock_details()
+    if lock_pid is not None and lock_pid != pid:
+        return None
+    return state
+
+
+def shutdown_override():
+    """本轮的一次性关机覆盖（GUI 写、master 收尾读完即删）；没有返回 None。"""
+    try:
+        data = json.loads(SHUTDOWN_OVERRIDE_FILE.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def set_shutdown_override(state, shutdown):
+    """写「本轮是否关机」的覆盖，只影响 state 对应的这一轮。
+
+    master 收尾时要求 pid / mode / time / run_start 四项全对才采信，所以四个
+    字段必须一起写：残留文件、别的班次、手动运行都不会被误用。原子替换写入，
+    master 不会读到半截 JSON。
+    """
+    payload = {
+        "pid": int(state.get("pid") or 0),
+        "mode": str(state.get("mode") or ""),
+        "time": str(state.get("time") or ""),
+        "run_start": str(state.get("started") or ""),
+        "shutdown": bool(shutdown),
+        "created": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    tmp = SHUTDOWN_OVERRIDE_FILE.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, SHUTDOWN_OVERRIDE_FILE)
+    return payload
+
+
+def clear_shutdown_override():
+    """清掉本轮覆盖（用户在询问里选「仅下次生效」时，把本轮还原成启动时设置）。"""
+    try:
+        SHUTDOWN_OVERRIDE_FILE.unlink()
+    except FileNotFoundError:
+        pass
 
 
 def _launch_master(cfg, extra_args, script_name="master.ps1"):

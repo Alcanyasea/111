@@ -64,7 +64,7 @@ Write-Ok "安装目录：$target"
 # 2) copy files
 Write-Step "复制程序文件..."
 New-Item -ItemType Directory -Path $target -Force | Out-Null
-foreach ($t in @(".gitignore","README.md","config.example.json","启动挂机.bat","启动控制台.bat","gui","scripts","plugins")) {
+foreach ($t in @(".gitignore","README.md","config.example.json","gui","scripts","plugins")) {
     $s = Join-Path $srcDir $t
     if (Test-Path $s) { Copy-Item $s (Join-Path $target (Split-Path $t -Leaf)) -Recurse -Force }
 }
@@ -238,20 +238,28 @@ try {
     $lnkPath = Join-Path $desktop "MAA 挂机控制台.lnk"
     $ws = New-Object -ComObject WScript.Shell
     $lnk = $ws.CreateShortcut($lnkPath)
-    $lnk.TargetPath = Join-Path $target "启动控制台.bat"
+    # 直接指向 pythonw，不经过 .bat：双击 bat 必然先显示一次 cmd 黑框。
+    $desktopPyw = $runtimePyw
+    if (-not (Test-Path -LiteralPath $desktopPyw)) {
+        $desktopPyw = Join-Path $target "gui\.venv\Scripts\pythonw.exe"
+    }
+    if (-not (Test-Path -LiteralPath $desktopPyw)) {
+        throw "未找到 pythonw.exe，无法创建无黑框启动入口"
+    }
+    $lnk.TargetPath = $desktopPyw
+    $lnk.Arguments = '"{0}"' -f (Join-Path $target "gui\main.py")
     $lnk.WorkingDirectory = $target
     $lnk.IconLocation = (Join-Path $target "gui\app.ico")
     $lnk.Description = "MAA 挂机控制台 v$Version"
     $lnk.Save()
-    Write-Ok "已创建桌面快捷方式「MAA 挂机控制台」"
+    Write-Ok "已创建桌面快捷方式「MAA 挂机控制台」（无控制台黑框）"
 } catch {
     Write-Warn "创建桌面快捷方式失败：$($_.Exception.Message)"
 }
 
 # 7) scheduled task (optional) — 与 GUI 控制台同一个任务名、同一套动作定义：
-#    pythonw 经 util.py 用 CREATE_NO_WINDOW 拉起 pwsh。仅 -WindowStyle Hidden
-#    在 Windows Terminal 作为默认终端时仍会弹窗；不走启动挂机.bat（bat 结尾的
-#    pause 会让计划任务进程在挂机结束后永不退出）。
+#    pythonw 经 util.py 用 CREATE_NO_WINDOW 拉起 pwsh；不经过任何 .bat，
+#    避免 Windows Terminal/conhost 在任务启动时先显示控制台窗口。
 $ans = Read-Host "是否创建计划任务（每天 04:00 / 16:00 自动挂机，需管理员权限）？[Y/N]"
 if ($ans -match '^[Yy]') {
     try {
@@ -285,9 +293,9 @@ if ($ans -match '^[Yy]') {
 Write-Ok "安装完成！"
 Write-Host ""
 Write-Host "接下来："
-Write-Host "  1. 双击桌面「MAA 挂机控制台」或 $target\启动控制台.bat 启动"
+Write-Host "  1. 双击桌面「MAA 挂机控制台」启动（无控制台黑框）"
 Write-Host "  2. 若路径未自动检测到，到「运行设置」页填写 MAA / MuMu ADB 路径"
 Write-Host "  3. 到「账号管理」页添加账号并「捕获」登录"
-Write-Host "  4. 手动挂机：双击 $target\启动挂机.bat"
+Write-Host "  4. 手动挂机/收菜：在控制台首页点「立即运行」或「基建收菜」"
 Write-Host ""
 Read-Host "按回车退出"

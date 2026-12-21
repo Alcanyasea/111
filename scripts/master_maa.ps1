@@ -15,7 +15,13 @@ function Convert-MaaChainName($chain) {
     }
 }
 
-function New-MaaLogState([string]$MaaDir) {
+function New-MaaLogState([string]$MaaDir, [int]$RepeatLimit = 0, [int]$RepeatWaitLimit = 0) {
+    # 原地打转阈值（2026-11-24 事故）：模拟器画面冻结后 MAA 仍每秒写 SubTask 回调，
+    # 连点同一个入口 15127 次，"180 秒无新回调"的停滞判定完全失效。改按 exec_times
+    # 判定同一子任务的实际执行次数：点击类 200 次、纯等待类 600 次（正常流程实测峰值
+    # 93 次，来自 LoadingIcon 的正常加载等待，故等待类给更宽的阈值防误伤）。
+    if ($RepeatLimit -le 0) { $RepeatLimit = 200 }
+    if ($RepeatWaitLimit -le 0) { $RepeatWaitLimit = 600 }
     $path = Join-Path $MaaDir 'debug\asst.log'
     $pos = 0L
     if (Test-Path -LiteralPath $path) {
@@ -34,6 +40,8 @@ function New-MaaLogState([string]$MaaDir) {
         Errors = [Collections.Generic.List[string]]::new()
         Timer = [Diagnostics.Stopwatch]::StartNew(); LastActivity = 0.0
         SawProgress = $false; ReadOK = $false; ReadFailures = 0
+        RepeatLimit = $RepeatLimit; RepeatWaitLimit = $RepeatWaitLimit
+        RepeatHit = ''; RepeatTask = ''; RepeatTimes = 0
     }
 }
 
@@ -70,6 +78,32 @@ function Read-MaaLogProgress($State) {
                     Log ('  [WARN] MAA 任务链报错: ' + (Convert-MaaChainName $chain))
                 }
             }
+            # 原地打转判定：MAA 的 exec_times 是同一子任务的累计执行次数。画面冻结时
+            # 点击被"成功执行"但界面不变，exec_times 会无限增长而日志仍在刷新——
+            # 只看"有没有新回调"永远等不到超时（2026-11-24 连点基建入口 15127 次）。
+            # 按 action 分类而不是按任务名：PRTS1（战斗开始检测）是 DoNothing 每 5 秒
+            # 轮询一次、正常能到 90 次，按点击类的 200 次会误伤。
+            if (-not $State.RepeatHit) {
+                $repeatLimit = if ($State.RepeatLimit) { [int]$State.RepeatLimit } else { 200 }
+                $repeatWaitLimit = if ($State.RepeatWaitLimit) { [int]$State.RepeatWaitLimit } else { 600 }
+                foreach ($match in [regex]::Matches($chunk,
+                    '"action":"([^"]+)","algorithm":"[^"]*","exec_times":(\d+),"max_times":(\d+),"result":\{[^}]*\},"task":"([^"]+)"')) {
+                    $action = $match.Groups[1].Value
+                    $times = [int]$match.Groups[2].Value
+                    $task = $match.Groups[4].Value
+                    # 纯等待（DoNothing/JustReturn，含 LoadingIcon/PRTS1 这类轮询）正常会
+                    # 连续几十次，给 3 倍余量；加载类任务名同样按等待处理。
+                    $isWait = ($action -eq 'DoNothing' -or $action -eq 'JustReturn') -or
+                        $task -match '(?i)loading|connecting|wait'
+                    $limit = if ($isWait) { $repeatWaitLimit } else { $repeatLimit }
+                    if ($times -ge $limit) {
+                        $State.RepeatHit = ('{0}×{1}' -f $task, $times)
+                        $State.RepeatTask = $task
+                        $State.RepeatTimes = $times
+                        break
+                    }
+                }
+            }
             $State.Carry = $chunk.Substring([math]::Max(0, $chunk.Length - 4096))
         }
         $State.ObservedLength = $length
@@ -91,8 +125,12 @@ function Read-MaaLogProgress($State) {
     }
 }
 
-function Wait-MAADone($t, $maaDir, $maaProc, $State) {
+function Wait-MAADone($t, $maaDir, $maaProc, $State, [int]$HardLimitSec = 0) {
+    # 单账号硬上限（秒）：无论日志有没有进展都要收口——正常一个号 16-17 分钟，
+    # 45 分钟足够跑完最慢的关卡；只作最后兜底，能在前一步发现的问题由前面分支处理。
+    if ($HardLimitSec -le 0) { $HardLimitSec = 2700 }
     if ($null -eq $State) { $State = New-MaaLogState $maaDir }
+    $script:LastMaaRepeatHit = ''
     $script:LastMaaChainErrors = $State.Errors
     Log ("Waiting for MAA tasks... ({0} 秒无战斗/任务进展判超时)" -f $t)
     $watcher = $null
@@ -152,9 +190,16 @@ function Wait-MAADone($t, $maaDir, $maaProc, $State) {
                     return 'log-error'
                 }
             } else {
+                if ($State.RepeatHit) {
+                    $script:LastMaaRepeatHit = $State.RepeatHit
+                    Log ('  [WARN] MAA 原地打转：{0} 已重复 {1} 次，判定卡死' -f
+                        $State.RepeatTask, $State.RepeatTimes)
+                    return 'repeat'
+                }
                 if ($deadCount -ge 2 -and ($State.SawProgress -or
                     $State.Timer.Elapsed.TotalSeconds - $deadAt -ge $restartGrace)) {
-                    # 日志未知时不自动重启：不能证明尚未执行过任务。
+                    # 日志未知时不在这里原地重启（不能证明尚未执行过任务）：返回 interrupted，
+                    # 由管线层按失败重跑整个账号（2026-11-26 起，不再作为「结果待确认」跳过重试）。
                     if ($State.Errors.Count -gt 0) { return 'chain-error' }
                     if ($State.SawProgress -or -not $State.ReadOK) { return 'interrupted' }
                     return 'dead-early'
@@ -163,6 +208,13 @@ function Wait-MAADone($t, $maaDir, $maaProc, $State) {
                     if ($State.Errors.Count -gt 0) { return 'chain-error' }
                     if (-not $State.ReadOK) { return 'interrupted' }
                     return 'stall'
+                }
+                if ($HardLimitSec -gt 0 -and $State.Timer.Elapsed.TotalSeconds -ge $HardLimitSec) {
+                    # 最后兜底：MAA 进程活着、日志一直有进展但任务永远跑不完（死循环、
+                    # 极端慢速关卡、命令行卡住都无法区分）——按失败收口，交给重试与关机流程。
+                    Log ('  [WARN] MAA 单账号运行超过 {0} 分钟，判定失败' -f
+                        [math]::Round($HardLimitSec / 60))
+                    return 'hard-timeout'
                 }
             }
             if ($watcher) {
@@ -243,11 +295,25 @@ function Find-MaaRestart($MaaDir, $Previous, $State) {
     }
 }
 
-function Run-MAA($exe, $dir, $label) {
+function Run-MAA($exe, $dir, $label, [int]$RoundRemainSec = 0) {
     Log ('=== Run MAA [' + $label + '] ===')
     $script:LastMaaStatus = 'launch-error'
     $script:LastMaaChainErrors = [Collections.Generic.List[string]]::new()
     $script:LastMaaCleanupWarning = ''
+    $script:LastMaaRepeatHit = ''
+    # 主脚本（master_lib）里定义；测试/单文件加载时未定义，回退内置默认值
+    $repeatLimit = if ($maaRepeatLimit) { [int]$maaRepeatLimit } else { 200 }
+    $repeatWaitLimit = if ($maaRepeatWaitLimit) { [int]$maaRepeatWaitLimit } else { 600 }
+    $hardLimitSec = if ($maaHardLimitSec) { [int]$maaHardLimitSec } else { 2700 }
+    # 硬上限必须明显高于「无进展超时」，否则用户把 maa_min 调大（例如 60 分钟）后，
+    # 固定 45 分钟的硬上限会反过来切断本来正常的慢任务。
+    if ($maaStallTimeoutSec -and $hardLimitSec -le $maaStallTimeoutSec) {
+        $hardLimitSec = [int]$maaStallTimeoutSec * 2
+    }
+    # 整轮剩余预算更紧时以它为准；超时原因单独记为 round-timeout，便于区分
+    # 「这个号自己慢」和「整轮该收了」。
+    $roundLimited = ($RoundRemainSec -gt 0 -and $RoundRemainSec -lt $hardLimitSec)
+    if ($roundLimited) { $hardLimitSec = $RoundRemainSec }
     $maaProc = $null
     $state = $null
     try {
@@ -258,12 +324,15 @@ function Run-MAA($exe, $dir, $label) {
             $state = $null
             try {
                 if (Test-Path -LiteralPath $signalFile) { Remove-Item -LiteralPath $signalFile -Force -ErrorAction Stop }
-                $state = New-MaaLogState $dir
+                $state = New-MaaLogState $dir $repeatLimit $repeatWaitLimit
                 Log 'Launching MAA...'
                 $maaProc = Start-Process $exe -WorkingDirectory $dir -PassThru -ErrorAction Stop
                 if ($null -eq $maaProc) { throw 'MAA 未返回进程句柄' }
                 # 不再固定睡 5 秒；启动瞬间的进展、错误和完成都在本次游标范围内。
-                $script:LastMaaStatus = Wait-MAADone $maaStallTimeoutSec $dir $maaProc $state
+                $script:LastMaaStatus = Wait-MAADone $maaStallTimeoutSec $dir $maaProc $state $hardLimitSec
+                if ($roundLimited -and $script:LastMaaStatus -eq 'hard-timeout') {
+                    $script:LastMaaStatus = 'round-timeout'
+                }
             } finally {
                 foreach ($owned in @($maaProc, $script:LastMaaActiveProcess) | Where-Object { $_ } | Sort-Object Id -Unique) {
                     try {

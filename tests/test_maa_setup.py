@@ -91,16 +91,53 @@ class MaaSetupTest(unittest.TestCase):
         self.assertEqual(gui["ConnectSettings"]["AdbPath"], r"D:\adb.exe")
         self.assertEqual(gui["ConnectSettings"]["Address"], "127.0.0.1:16384")
         self.assertTrue(gui["StartUpSettings"]["RunDirectly"])
-        self.assertTrue(gui["RuntimeSettings"]["PostRunScript"].endswith(
-            "signal_done.bat"))
+        self.assertEqual(
+            gui["RuntimeSettings"]["PostRunScript"],
+            '"%s" -noWindow' % (self.scripts / "signal_done.bat"),
+            "路径必须加引号供 MAA 分离参数，并启用 CreateNoWindow")
 
-    def test_unrelated_scheme_untouched(self):
-        """同一份配置里别的服务器方案不应被改写（官服目录里的「B服」方案）。"""
-        self._write("Default", {"Default": _scheme("Official"),
-                                "B服": _scheme("Bilibili")})
+    def test_existing_signal_callback_is_upgraded_without_window(self):
+        """旧版裸路径必须升级；只有带引号时 MAA 才会识别 -noWindow。"""
+        scheme = _scheme("Official")
+        scheme["Gui"]["RuntimeSettings"]["PostRunScript"] = str(
+            self.scripts / "signal_done.bat")
+        self._write("Default", {"Default": scheme})
+        ok, msg = apply_server_config(self.cfg, "official")
+        self.assertTrue(ok, msg)
+        signal = self._read()["Configurations"]["Default"]["Gui"][
+            "RuntimeSettings"]["PostRunScript"]
+        self.assertEqual(signal, '"%s" -noWindow' % (
+            self.scripts / "signal_done.bat"))
+
+    def test_all_signal_schemes_upgraded_without_touching_other_settings(self):
+        """官服/B服/大小号/收菜各自独立，旧回调必须全部升级。"""
+        schemes = {}
+        for name, client in (("Default", "Official"), ("B服", "Bilibili"),
+                             ("官服大号", "Official"), ("收菜", "Official")):
+            schemes[name] = _scheme(client)
+            schemes[name]["Gui"]["RuntimeSettings"]["PostRunScript"] = str(
+                self.scripts / "signal_done.bat")
+        self._write("Default", schemes)
         ok, msg = apply_server_config(self.cfg, "official")
         self.assertTrue(ok, msg)
         cfgs = self._read()["Configurations"]
+        expected = '"%s" -noWindow' % (self.scripts / "signal_done.bat")
+        for name in schemes:
+            self.assertEqual(
+                cfgs[name]["Gui"]["RuntimeSettings"]["PostRunScript"], expected)
+        self.assertEqual(cfgs["B服"]["Gui"]["RuntimeSettings"]["ClientType"],
+                         "Bilibili", "只升级结束回调，不改其他方案客户端类型")
+
+    def test_custom_script_and_unrelated_scheme_untouched(self):
+        """不是本项目结束脚本的自定义路径不应被改写。"""
+        other = _scheme("Bilibili")
+        other["Gui"]["RuntimeSettings"]["PostRunScript"] = r"D:\tools\my_done.bat"
+        self._write("Default", {"Default": _scheme("Official"), "B服": other})
+        ok, msg = apply_server_config(self.cfg, "official")
+        self.assertTrue(ok, msg)
+        cfgs = self._read()["Configurations"]
+        self.assertEqual(cfgs["B服"]["Gui"]["RuntimeSettings"]["PostRunScript"],
+                         r"D:\tools\my_done.bat")
         self.assertEqual(cfgs["B服"]["Gui"]["RuntimeSettings"]["ClientType"],
                          "Bilibili")
 

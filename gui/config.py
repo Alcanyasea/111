@@ -165,6 +165,15 @@ DEFAULTS = {
         "maa_min": 3,             # MAA 无战斗/任务进展判超时（分钟）；正常挂机不限制总时长
         "launch_wait_sec": 120,   # 模拟器启动等待上限（秒）
         "game_update_min": 90,    # 游戏更新检测最长等待（分钟）
+        # 以下三项界面不展示，手改 config.json 或在这里调：
+        # 模拟器画面冻结时 MAA 每秒仍在写日志，"无进展超时"永远等不到，
+        # 改按 MAA 的 exec_times 判定同一子任务重复次数（点击类 200、加载等待类 600）。
+        "maa_repeat_max": 200,
+        "maa_repeat_wait_max": 600,
+        # 单账号 MAA 硬上限（分钟）：进程活着+日志一直刷但跑不完时的最后兜底
+        "maa_hard_max_min": 45,
+        # 整轮总时长上限（分钟）：全部账号 + 失败重试的总预算，到点不再启动新账号
+        "round_max_min": 180,
     },
     "accounts": [
         # 账号数组（顺序即运行顺序）。slot = scripts\accounts\<slot> 登录数据目录。

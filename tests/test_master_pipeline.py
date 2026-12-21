@@ -135,14 +135,46 @@ Invoke-AccountRun $acc 1 $false | ConvertTo-Json
         self.assertTrue(r['OK'])
         self.assertEqual(r['Status'], 'warning')
 
-    def test_unreadable_completion_is_unknown_and_not_retried(self):
+    def test_interrupted_maa_is_a_retryable_failure(self):
+        # 被打断不区分「是否已执行过部分任务」：按失败处理并进入失败号重试（接受重复执行）
+        r = self.run_case(r'''
+function Run-MAA { $script:LastMaaStatus = 'interrupted'; return $false }
+Invoke-AccountRun $acc 1 $false | ConvertTo-Json
+''')
+        self.assertFalse(r['OK'])
+        self.assertEqual(r['Status'], 'failed')
+        self.assertTrue(r['RetryAllowed'])
+        self.assertEqual(r['Reason'], 'MAA 进程中断')
+        self.assertEqual(r['Step'], 'MAA 运行')
+
+    def test_unreadable_completion_is_a_retryable_failure(self):
         r = self.run_case(r'''
 function Run-MAA { $script:LastMaaStatus = 'log-error'; return $false }
 Invoke-AccountRun $acc 1 $false | ConvertTo-Json
 ''')
         self.assertFalse(r['OK'])
-        self.assertEqual(r['Status'], 'unknown')
-        self.assertFalse(r['RetryAllowed'])
+        self.assertEqual(r['Status'], 'failed')
+        self.assertTrue(r['RetryAllowed'])
+        self.assertIn('日志不可读', r['Reason'])
+
+    def test_every_maa_failure_is_eligible_for_retry(self):
+        # 防回归：不允许再出现「按失败之外的某种结果收口、因此不重试」的 MAA 状态
+        r = self.run_case(r'''
+$script:seen = [ordered]@{}
+foreach ($status in @('stall', 'repeat', 'hard-timeout', 'round-timeout', 'dead', 'interrupted',
+        'dead-early', 'launch-error', 'log-error', 'chain-error', 'brand-new-status')) {
+    $script:current = $status
+    function Run-MAA { $script:LastMaaStatus = $script:current; return $false }
+    $res = Invoke-AccountRun $acc 1 $false
+    $script:seen[$status] = @{ ok = $res.OK; status = $res.Status; retry = $res.RetryAllowed }
+}
+$script:seen | ConvertTo-Json -Depth 4
+''')
+        self.assertEqual(len(r), 11)
+        for status, outcome in r.items():
+            self.assertFalse(outcome['ok'], status)
+            self.assertEqual(outcome['status'], 'failed', status)
+            self.assertTrue(outcome['retry'], status)
 
     def test_restore_failure_is_visible_without_repeating_tasks(self):
         r = self.run_case(r'''

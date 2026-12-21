@@ -97,6 +97,8 @@ function Save-RunHistory($fatalReason) {
             passed    = 0
             failed    = 0
             warned    = @($results | Where-Object { $_.Status -eq 'warning' }).Count
+            # 2026-11-26 起主控不再产生 unknown（被打断一律按失败重试），新记录恒为 0；
+            # 字段保留以免改变运行历史 JSON 的字段集（旧记录里仍可能出现，GUI 兼容展示）
             unknown   = @($results | Where-Object { $_.Status -eq 'unknown' }).Count
             fatal     = [string]$fatalReason
             accounts  = $accs
@@ -105,7 +107,7 @@ function Save-RunHistory($fatalReason) {
             $obj.failed = 1   # 没跑起来（如模拟器启动失败）也留痕，历史页可见
         } else {
             $obj.passed = @($results | Where-Object { $_.OK -and $null -ne $_.Minutes }).Count
-            $obj.failed = @($results | Where-Object { -not $_.OK -and $_.Status -ne 'unknown' }).Count
+            $obj.failed = @($results | Where-Object { -not $_.OK }).Count
         }
         $json = ConvertTo-Json -InputObject $obj -Depth 5
         # UTF-8 无 BOM（PS 5.1 的 Out-File utf8 带 BOM，GUI 读带 BOM 文件要 utf-8-sig，统一无 BOM）

@@ -76,6 +76,9 @@ function Run-MAA($exe, $dir, $label) {
         $value = if ($fixture.maa_status -is [string]) { $fixture.maa_status } else { $fixture.maa_status.$label }
         if ($value) { $script:LastMaaStatus = $value; return $false }
     }
+    if ($fixture.maa_status_first -and $label -eq 'one' -and $script:attempts['slot 1'] -eq 1) {
+        $script:LastMaaStatus = [string]$fixture.maa_status_first; return $false
+    }
     if ($fixture.fail_always -and $label -eq 'one') {
         $script:LastMaaStatus = 'stall'
         return $false
@@ -108,7 +111,8 @@ class MasterEntryTest(unittest.TestCase):
                   legacy_times=("0٤:00", "16:00"),
                   legacy_enabled=(True, True),
                   legacy_shutdown=(False, False), refresh_fail=False, maa_status='', restore_fail=False,
-                  accounts=None, expected_exit=0, entry="master.ps1"):
+                  maa_status_first='', accounts=None, expected_exit=0, entry="master.ps1",
+                  no_shutdown=True, override=None, expect_history=False):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             for name in ("master.ps1", "master_pipeline.ps1", "run_account.ps1"):
@@ -130,7 +134,7 @@ class MasterEntryTest(unittest.TestCase):
                 collect_times = [{"time": "00:00", "enabled": True, "shutdown": True}]
             fixture = {"accounts": accounts, "fail_first": fail_first,
                        "refresh_fail": refresh_fail, "maa_status": maa_status,
-                       "restore_fail": restore_fail,
+                       "maa_status_first": maa_status_first, "restore_fail": restore_fail,
                        "fail_always": fail_always, "config": {
                            "notify": {"enabled": notify_on_success,
                                       "on_success": notify_on_success},
@@ -148,14 +152,19 @@ class MasterEntryTest(unittest.TestCase):
                     "morning_shutdown": legacy_shutdown[0],
                     "evening_shutdown": legacy_shutdown[1]}
             (root / "fixture.json").write_text(json.dumps(fixture), encoding="utf-8")
-            flags = ["-NoShutdown"] if entry == "master.ps1" else []
+            if override is not None:
+                (root / "shutdown_override.json").write_text(
+                    json.dumps(override), encoding="utf-8")
+            flags = ["-NoShutdown"] if (entry == "master.ps1" and no_shutdown) else []
             proc = subprocess.run([PWSH, "-NoProfile", "-File", str(root / entry),
                                    *flags, *args], capture_output=True,
                                   encoding="utf-8", errors="replace", timeout=20,
                                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             self.assertEqual(proc.returncode, expected_exit, proc.stdout + proc.stderr)
             if expected_exit:
-                self.assertFalse((root / "result.json").exists())
+                # 启动失败等 FATAL 在写运行历史之前就退出；收尾阶段的异常
+                # （例如这里故意抛错的关机调用）历史已经写过，用 expect_history 放开
+                self.assertEqual((root / "result.json").exists(), expect_history)
                 return
             self.assertEqual(proc.stderr, "", proc.stderr)
             return json.loads((root / "result.json").read_text(encoding="utf-8"))
@@ -176,11 +185,48 @@ class MasterEntryTest(unittest.TestCase):
         self.assertTrue(any('收尾异常' in e for e in notices))
         self.assertFalse(any('全部成功' in e for e in notices))
 
-    def test_unknown_completion_notifies_without_repeating_gameplay(self):
-        r = self.run_entry(maa_status='log-error', notify_on_success=True)
-        self.assertEqual(sum(e.startswith('maa|') for e in r['events']), 2)
-        self.assertTrue(all(a['Status'] == 'unknown' for a in r['results']))
-        self.assertTrue(any('结果待确认' in e for e in r['events'] if e.startswith('notify|')))
+    def test_interrupted_maa_is_retried_and_reported_as_failure(self):
+        # 被打断（进程中断 / 完成后日志不可读）一律按失败重跑一遍，不再有「结果待确认」：
+        # 首跑 + 重试各启动一次 MAA；重试仍被打断则只推送普通失败通知。
+        reasons = {'interrupted': 'MAA 进程中断', 'log-error': '日志不可读'}
+        for status, reason in reasons.items():
+            with self.subTest(status=status):
+                r = self.run_entry(maa_status=status, notify_on_success=True)
+                self.assertEqual(r['events'].count('maa|one'), 2)
+                self.assertEqual(r['events'].count('maa|two'), 2)
+                self.assertTrue(all(a['Status'] == 'failed' and a['Retried'] for a in r['results']))
+                self.assertEqual((r['passed'], r['failed']), (0, 2))
+                notices = [e for e in r['events'] if e.startswith('notify|')]
+                self.assertEqual(len(notices), 2)
+                for notice in notices:
+                    self.assertIn('MAA 挂机失败：', notice)
+                    self.assertIn(reason, notice)
+                    self.assertIn('重试后仍失败', notice)
+                    self.assertIn('本轮共 2 个账号：成功 0 · 失败 2', notice)
+                text = '\n'.join(r['events'] + r['logs'])
+                self.assertNotIn('待确认', text)
+                self.assertNotIn('不自动重跑', text)
+                self.assertNotIn('[UNKNOWN]', text)
+                self.assertIn('  [FAIL] one', text)
+
+    def test_interrupted_first_attempt_can_succeed_on_retry(self):
+        r = self.run_entry(maa_status_first='interrupted', notify_on_success=True)
+        one, two = r["results"]
+        self.assertTrue(one["OK"])
+        self.assertTrue(one["Retried"])
+        self.assertEqual(one["FirstFailReason"], "MAA 进程中断")
+        self.assertFalse(two["Retried"])
+        self.assertEqual((r["passed"], r["failed"]), (2, 0))
+        # 重试走完整管线：重新切号、登录校验后再启动 MAA
+        self.assertEqual(r["events"].count("slot_switch.ps1|slot 1"), 2)
+        self.assertEqual(r["events"].count("slot_switch.ps1|slot 2"), 1)
+        self.assertEqual(r["events"].count("maa|one"), 2)
+        # 首跑报错的号必须通知最终结局：这里翻身后推「重试成功」，正文带首跑死因
+        notices = [e for e in r["events"] if e.startswith("notify|")]
+        self.assertEqual(len(notices), 2)
+        self.assertIn("MAA 挂机重试成功：「one」", notices[0])
+        self.assertIn("首跑失败：MAA 进程中断", notices[0])
+        self.assertIn("MAA 挂机完成", notices[1])
 
     def test_collect_restore_failure_is_reported_as_cleanup_warning(self):
         r = self.run_entry(args=('-InfrastCollect',), restore_fail=True)
@@ -188,12 +234,16 @@ class MasterEntryTest(unittest.TestCase):
         self.assertTrue(all(a['Status'] == 'warning' for a in r['results']))
         self.assertTrue(any('收尾异常' in e for e in r['events'] if e.startswith('notify|')))
 
-    def test_mixed_failure_popup_keeps_unknown_distinct(self):
-        r = self.run_entry(maa_status={'one': 'log-error', 'two': 'stall'})
+    def test_mixed_failure_popup_labels_interruption_as_failure(self):
+        r = self.run_entry(maa_status={'one': 'interrupted', 'two': 'stall'})
         popup = next(e for e in r['events'] if e.startswith('popup|'))
-        self.assertIn('[待确认] one', popup)
+        self.assertIn('[失败] one', popup)
         self.assertIn('[失败] two', popup)
-        self.assertEqual(sum(e == 'maa|one' for e in r['events']), 1)
+        self.assertIn('MAA 进程中断，重试后仍失败', popup)
+        self.assertNotIn('待确认', popup)
+        self.assertEqual(r['events'].count('maa|one'), 2)
+        self.assertEqual(r['events'].count('maa|two'), 2)
+        self.assertEqual(r['failed'], 2)
 
     def test_retry_reuses_pipeline_and_retains_first_failure(self):
         r = self.run_entry(fail_first=True)
@@ -322,6 +372,21 @@ class MasterEntryTest(unittest.TestCase):
             {"time": "16:00", "enabled": False, "shutdown": False},
         ])
         self.assertTrue(r["shutdown"])
+
+    def test_running_override_cancels_this_run_shutdown(self):
+        # 运行中在控制台关掉开关并选「本轮也生效」：收尾不调用 shutdown
+        # （harness 里的 shutdown 会抛错，没抛 = 确实没关机），日志留痕
+        r = self.run_entry(no_shutdown=False, override={
+            "mode": "farm", "time": "00:00",
+            "run_start": "2026-10-28 00:00:00", "shutdown": False})
+        self.assertIn("运行中修改已生效", "\n".join(r["logs"]))
+
+    def test_stale_override_cannot_change_this_run(self):
+        # 上一轮残留（run_start 不同）必须无视：班次开关开着就照常关机，
+        # shutdown 抛错 → 进程以非 0 退出，也不写运行历史
+        self.run_entry(no_shutdown=False, expected_exit=1, expect_history=True, override={
+            "mode": "farm", "time": "00:00",
+            "run_start": "2026-10-27 00:00:00", "shutdown": False})
 
     def test_failure_notification_includes_skipped_count(self):
         r = self.run_entry(disabled=True, fail_always=True)

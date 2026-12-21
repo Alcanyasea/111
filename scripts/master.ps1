@@ -52,6 +52,38 @@ if (-not ($NoShutdown -or $SkipMAA -or $InfrastCollect -or $SwitchTo -or $NoLogi
     }
 }
 
+# ---- 运行中改「关机」开关：收尾判定 ----
+# 控制台允许在运行中关掉/打开某个班次的关机开关时选择「对本轮也生效」：
+# 选择后 GUI 写 shutdown_override.json（pid + mode + time + run_start 四项），
+# master 收尾时以它覆盖启动时的快照。只认四项都对得上本轮的文件——上一轮
+# 残留、别的班次、手动运行一律忽略（误关机的代价远大于少关一次）。
+# 文件是一次性的：读完即删，不会影响下一班。pid 缺省/非正数时只靠其余三项定位
+# （测试与手工排查用；GUI 总会写 pid）。
+function Get-RunShutdownDecision {
+    param(
+        [string]$Path,
+        [string]$Mode,
+        [string]$Time,
+        [string]$RunStart,
+        [bool]$Snapshot
+    )
+    if ([string]::IsNullOrWhiteSpace($Path) -or -not (Test-Path -LiteralPath $Path)) { return $Snapshot }
+    try {
+        $state = Get-Content -LiteralPath $Path -Raw -Encoding UTF8 | ConvertFrom-Json
+    } catch {
+        return $Snapshot
+    }
+    if ($null -eq $state -or $null -eq $state.PSObject.Properties['shutdown']) { return $Snapshot }
+    if ([string]$state.mode -ne $Mode -or [string]$state.time -ne $Time -or
+        [string]$state.run_start -ne $RunStart) { return $Snapshot }
+    $overridePid = 0
+    try { $overridePid = [int]$state.pid } catch { $overridePid = 0 }
+    if ($overridePid -gt 0 -and $overridePid -ne $PID) { return $Snapshot }
+    # 只认真正的布尔值：字符串 "false" 转 [bool] 会变成 true，非布尔一律退回快照
+    if ($state.shutdown -isnot [bool]) { return $Snapshot }
+    return $state.shutdown
+}
+
 # ---- 加载库文件（拆分重构 v4.3）：顺序固定，后一层依赖前一层定义的变量/函数 ----
 . (Join-Path $PSScriptRoot "master_lib.ps1")
 . (Join-Path $PSScriptRoot "master_plugins.ps1")
@@ -260,8 +292,38 @@ if ($InfrastCollect) {
     }
 }
 
+# ---- 本轮运行快照 + 关机覆盖文件路径（供控制台判断「运行中改开关」是否指本轮）----
+# 快照只写当前进程能自证的信息（PID + 模式 + 时间点 + 启动时间）。控制台拿
+# master.lock / 进程名校验后才采信；写失败只是退化为旧行为（不提供本轮选项），
+# 绝不影响运行本身。
+$runShutdownTime = if ($InfrastCollect) {
+    if ($null -ne $pickC) { [string]$pickC.time } else { "" }
+} else {
+    if ($null -ne $pick) { [string]$pick.time } else { "" }
+}
+$runStatePath = Join-Path $scriptDir "run_state.json"
+$shutdownOverridePath = Join-Path $scriptDir "shutdown_override.json"
+try {
+    [pscustomobject]@{
+        pid      = $PID
+        mode     = [string]$runMode
+        time     = $runShutdownTime
+        batch    = [string]$bsBatch
+        shutdown = [bool]$shutdownEnabled
+        manual   = [bool]$NoShutdown
+        started  = [string]$runStartTs
+    } | ConvertTo-Json -Compress | Set-Content -LiteralPath $runStatePath -Encoding UTF8
+} catch {
+    Log ("  [WARN] 本轮运行状态写入失败（不影响运行）：" + $_)
+}
+
 $results = @()
 $totalSw = [System.Diagnostics.Stopwatch]::StartNew()
+# 整轮预算：到点后不再启动新账号并收尾（0/负值关闭）。含重试阶段，防止「每号都慢」
+# 叠加成整轮拖到天亮。正常一轮 70-80 分钟，默认 3 小时。
+if ($maaRoundLimitSec -gt 0) {
+    Log ('[Round] 整轮总时长上限：{0} 分钟（含失败重试）' -f [math]::Round($maaRoundLimitSec / 60))
+}
 
 if (-not (Start-MuMu)) {
     $startErr = if ($script:StartMuMuError) { [string]$script:StartMuMuError } else { "模拟器启动失败" }
@@ -275,7 +337,19 @@ if (-not (Start-MuMu)) {
         if ($notifyTitle.Length -gt 28) { $notifyTitle = "MAA 挂机未运行" }
         $notifyBody = "启动时间：{0}`n原因：{1}`n（本轮未执行任何账号）" -f $runStartTs, $startErr
         Send-RunNotify $notifyTitle $notifyBody
-        if (-not $NoShutdown -and $shutdownEnabled) {
+        # 运行中关掉关机开关同样对「没跑起来」这一轮生效（用户意图是本次别关）
+        $fatalShutdown = Get-RunShutdownDecision -Path $shutdownOverridePath `
+            -Mode $runMode -Time $runShutdownTime -RunStart $runStartTs -Snapshot $shutdownEnabled
+        if ($fatalShutdown -ne $shutdownEnabled) {
+            Log ("[Schedule] 运行中修改已生效：本轮结束{0}" -f $(if ($fatalShutdown) { "关机" } else { "不关机" }))
+        }
+        if (Test-Path -LiteralPath $shutdownOverridePath) {
+            Remove-Item -LiteralPath $shutdownOverridePath -Force -ErrorAction SilentlyContinue
+        }
+        if (Test-Path -LiteralPath $runStatePath) {
+            Remove-Item -LiteralPath $runStatePath -Force -ErrorAction SilentlyContinue
+        }
+        if (-not $NoShutdown -and $fatalShutdown) {
             Log ("{0} - 通知已发送，60秒后自动关机" -f $startErr)
             shutdown /s /t 60
         }
@@ -289,7 +363,7 @@ $total = $accountList.Count
 $idx = 0
 foreach ($acc in $accountList) {
     $idx++
-    $results += (Invoke-AccountRun $acc $idx $false)
+    $results += (Invoke-AccountRun $acc $idx $false $maaRoundLimitSec)
 }
 # ---- 失败重试：有账号失败时（部分失败或全部失败），整轮跑完后对失败号按原顺序
 # 完整重试一遍（切号→登录校验→插件→MAA 与首跑同一管线）。全失败常见于系统性
@@ -297,6 +371,8 @@ foreach ($acc in $accountList) {
 # 重试仍失败的号才计入最终失败——弹窗/通知/关机都按重试后的结果判定；
 # 重试成功的号按成功计（运行历史带 retried 标记）。Reason 只存纯失败说明，
 # 「重试后仍失败」由 Retried 标记承载，展示（弹窗/历史/推送）时再拼。
+# MAA 被打断（进程中断 / 完成后日志不可读）同样进入这里的重试：不判断是否已执行过
+# 部分任务，接受重复执行（2026-11-26 起取消「结果待确认」）。
 # 手动切号（-SwitchTo）人在电脑前，失败可手动再点，不走自动重试。
 if (-not $SwitchTo) {
     $attempted = @($results | Where-Object { $null -ne $_.Minutes })
@@ -308,10 +384,15 @@ if (-not $SwitchTo) {
         for ($i = 0; $i -lt $accountList.Count; $i++) {
             # $results 与 $accountList 按序一一对应（每个账号恰好追加一条）
             if ($null -eq $results[$i] -or $results[$i].OK -or $results[$i].RetryAllowed -eq $false -or $null -eq $results[$i].Minutes) { continue }
+            # 整轮预算已用完：不再重试，保留首跑的失败原因（比覆盖成「超限跳过」有用）
+            if ($maaRoundLimitSec -gt 0 -and $totalSw.Elapsed.TotalSeconds -ge $maaRoundLimitSec) {
+                Log '  [Round] 本轮总时长超限，跳过剩余重试'
+                break
+            }
             # 记下首跑失败原因：重试翻身的号推送「重试成功」时展示死因
             $prevReason = [string]$results[$i].Reason
             # 重试调用传入 $IsRetry=$true，失败返回自带 Retried 标记
-            $results[$i] = Invoke-AccountRun $accountList[$i] ($i + 1) $true
+            $results[$i] = Invoke-AccountRun $accountList[$i] ($i + 1) $true $maaRoundLimitSec
             if ($results[$i].OK -and $prevReason) {
                 Add-Member -InputObject $results[$i] -NotePropertyName FirstFailReason `
                     -NotePropertyValue $prevReason
@@ -362,26 +443,40 @@ if ($SwitchTo) {
 $totalDur = [math]::Round($totalSw.Elapsed.TotalMinutes, 1)
 # @(...) wrapper required - in PS 5.1, .Count on a single PSCustomObject returns $null
 $passed = @($results | Where-Object { $_.OK -and $null -ne $_.Minutes }).Count
-$failed = @($results | Where-Object { -not $_.OK -and $_.Status -ne 'unknown' }).Count
+$failed = @($results | Where-Object { -not $_.OK }).Count
 $warned = @($results | Where-Object { $_.Status -eq 'warning' }).Count
-$unknown = @($results | Where-Object { $_.Status -eq 'unknown' }).Count
 $skipped = @($results | Where-Object { $null -eq $_.Minutes }).Count
 $resultSummary = ("本轮共 {0} 个账号：成功 {1} · 失败 {2}" -f @($results).Count, $passed, $failed)
 if ($skipped -gt 0) { $resultSummary += " · 跳过 $skipped" }
 if ($warned -gt 0) { $resultSummary += " · 成功但收尾异常 $warned" }
-if ($unknown -gt 0) { $resultSummary += " · 结果待确认 $unknown" }
 
 Log " "
 Log "========================================"
 Log "SUMMARY"
 Log "========================================"
 foreach ($r in $results) {
-    $status = if ($r.Status -eq 'unknown') { 'UNKNOWN' } elseif ($r.Status -eq 'warning') { 'WARN' } elseif ($r.OK) { "OK" } else { "FAIL" }
+    $status = if ($r.Status -eq 'warning') { 'WARN' } elseif ($r.OK) { "OK" } else { "FAIL" }
     Log ("  [{0}] {1} - {2}" -f $status, $r.Account, $r.Duration)
 }
 Log ("----------------------------------------")
 Log ("Total: {0} min | Passed: {1} | Failed: {2}" -f $totalDur, $passed, $failed)
 Log "========================================"
+
+# 运行中在控制台改过开关并选了「对本轮生效」：以覆盖文件为准（一次性）。
+# 放在写运行历史之前，日志里能看到「运行中修改已生效」；同时删掉 run_state.json，
+# 控制台此后改开关会被明确告知「本轮已进入收尾」，不会再给出无效的本轮选项。
+$shutdownBeforeOverride = $shutdownEnabled
+$shutdownEnabled = Get-RunShutdownDecision -Path $shutdownOverridePath `
+    -Mode $runMode -Time $runShutdownTime -RunStart $runStartTs -Snapshot $shutdownEnabled
+if ($shutdownEnabled -ne $shutdownBeforeOverride) {
+    Log ("[Schedule] 运行中修改已生效：本轮结束{0}" -f $(if ($shutdownEnabled) { "关机" } else { "不关机" }))
+}
+if (Test-Path -LiteralPath $shutdownOverridePath) {
+    Remove-Item -LiteralPath $shutdownOverridePath -Force -ErrorAction SilentlyContinue
+}
+if (Test-Path -LiteralPath $runStatePath) {
+    Remove-Item -LiteralPath $runStatePath -Force -ErrorAction SilentlyContinue
+}
 
 # 本轮结果写入运行历史（所有模式都留痕；-SwitchTo 找不到槽位的 FATAL 在上面已单独退出）
 Save-RunHistory $null
@@ -391,8 +486,8 @@ Save-RunHistory $null
 Release-Lock
 
 # 成功 -> no popup, no confirmation needed
-if ($unknown -gt 0 -or $warned -gt 0) {
-    Log ("WARNING: 收尾异常 {0} · 结果待确认 {1} · FAILED {2}" -f $warned, $unknown, $failed)
+if ($warned -gt 0) {
+    Log ("WARNING: 收尾异常 {0} · FAILED {1}" -f $warned, $failed)
 } elseif ($failed -eq 0) {
     Log "ALL ACCOUNTS COMPLETED SUCCESSFULLY"
 } else {
@@ -404,15 +499,16 @@ if ($unknown -gt 0 -or $warned -gt 0) {
 # 汇总）；重试成功的账号也单独推送一条「重试成功」（正文带首跑死因）——重试的号
 # 无论成败都通知（2026-09-23 起）。手动切号/快速启动（-SwitchTo）人在电脑前，
 # GUI/日志已可见，不推送。
+# 通知只有成功 / 失败 / 完成但收尾异常三种：被打断的号已按失败走过重试，结局走
+# 对应的失败或「重试成功」推送，不再有「结果待确认」（2026-11-26）。
 # 顺序上必须先于本机弹窗与关机：失败弹窗会阻塞等点击，无人值守时不能让它挡住推送
 if (-not $SwitchTo) {
     $modeLabel = if ($InfrastCollect) { "基建收菜" } else { "挂机" }
-    foreach ($r in ($results | Where-Object { $_.Status -in @('warning', 'unknown') })) {
-        $label = if ($r.Status -eq 'warning') { '完成，收尾异常' } else { '结果待确认' }
+    foreach ($r in ($results | Where-Object { $_.Status -eq 'warning' })) {
         $detail = (@($r.Reason, $r.Warning) | Where-Object { $_ }) -join '；'
-        Send-RunNotify ("MAA {0}{1}：「{2}」" -f $modeLabel, $label, $r.Account) ("$detail`n为避免重复操作，本账号不自动重跑。`n$resultSummary")
+        Send-RunNotify ("MAA {0}完成，收尾异常：「{1}」" -f $modeLabel, $r.Account) ("$detail`n本账号任务已完成，不自动重跑。`n$resultSummary")
     }
-    foreach ($r in ($results | Where-Object { -not $_.OK -and $_.Status -ne 'unknown' })) {
+    foreach ($r in ($results | Where-Object { -not $_.OK })) {
         # 标题 = 账号 + 失败说明（Reason 本身已含步骤语义，如「切号失败」「MAA 无进展超时」）
         $failText = if ([string]$r.Reason) { [string]$r.Reason } else { "运行失败" }
         $title = "MAA {0}失败：「{1}」{2}" -f $modeLabel, $r.Account, $failText
@@ -443,7 +539,7 @@ if (-not $SwitchTo) {
 # 确认今天跑过了。skipped（停用）的号不列在推送里（只列实际跑了的）。
 # 与失败推送同为「先推送后关机」次序：关机倒计时不能挡住推送发出
 if (-not $SwitchTo -and $config -and $null -ne $config.notify -and
-    $config.notify.on_success -and $failed -eq 0 -and $warned -eq 0 -and $unknown -eq 0) {
+    $config.notify.on_success -and $failed -eq 0 -and $warned -eq 0) {
     $ranAccounts = @($results | Where-Object { $null -ne $_.Minutes })
     if ($ranAccounts.Count -gt 0) {
         $modeLabel = if ($InfrastCollect) { "基建收菜" } else { "挂机" }
@@ -462,8 +558,9 @@ if (-not $SwitchTo -and $config -and $null -ne $config.notify -and
 # 成败都关——失败场景通知已在上面发出，通知发完即关机（2026-09 废除「失败不关机」）；
 # 关机触发先于失败弹窗：弹窗阻塞等点击，不能挡住 60 秒倒计时。
 # GUI 手动运行传 -NoShutdown 跳过；-SwitchTo 切号后模拟器保持运行供手动游戏，绝不关机
+# 运行中的修改已在上方按覆盖文件判定完毕，这里只看最终结果
 if (-not $NoShutdown -and -not $SwitchTo -and $shutdownEnabled) {
-    $shutdownWhy = if ($unknown -gt 0 -or $warned -gt 0) { '收尾异常或待确认结果已推送通知' } elseif ($failed -eq 0) { "全部成功" } else { "失败已推送通知" }
+    $shutdownWhy = if ($warned -gt 0) { '收尾异常已推送通知' } elseif ($failed -eq 0) { "全部成功" } else { "失败已推送通知" }
     # 收菜模式（定时收菜）到这里说明该收菜计划项开了关机；挂机模式按班次显示
     $shutdownWhat = if ($InfrastCollect) { "定时收菜" } else { "$bsBatch 班" }
     Log ("{0}结束（{1}）- 60秒后自动关机" -f $shutdownWhat, $shutdownWhy)
@@ -477,11 +574,11 @@ if ($failed -gt 0) {
     $wshell = New-Object -ComObject WScript.Shell
     $body = "有 $failed 个账号失败！`n`n"
     foreach ($r in $results) {
-        $s = if ($r.Status -eq 'unknown') { '待确认' } elseif ($r.Status -eq 'warning') { '完成但收尾异常' } elseif ($r.OK) { '成功' } else { '失败' }
+        $s = if ($r.Status -eq 'warning') { '完成但收尾异常' } elseif ($r.OK) { '成功' } else { '失败' }
         $mark = if ($r.OK -and $r.Retried) { "（重试成功）" } else { "" }
         $body += ("  [{0}] {1} - {2}{3}" -f $s, $r.Account, $r.Duration, $mark)
         if (-not $r.OK -and $r.Reason) {
-            $retryNote = if ($r.Retried -and $r.Status -ne 'unknown') { "，重试后仍失败" } else { "" }
+            $retryNote = if ($r.Retried) { "，重试后仍失败" } else { "" }
             $body += "（" + $r.Reason + $retryNote + "）"
         }
         if ($r.Warning) { $body += '（' + $r.Warning + '）' }

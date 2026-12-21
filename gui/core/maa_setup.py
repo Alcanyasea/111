@@ -2,7 +2,7 @@
 """按服务器一键配置 MAA（修正 gui.new.json 关键项）。
 
 每个服务器独立按钮：修正当前配置下的客户端类型 / ADB 路径与地址 /
-RunDirectly（直接运行）/ 结束脚本 signal_done.bat / 常用任务启用。
+RunDirectly（直接运行）/ 结束脚本 signal_done.bat -noWindow / 常用任务启用。
 某服 MAA 目录缺失时，自动从另一服复制一份再修正（类似手动复制 MAA 文件夹）。
 """
 import json
@@ -64,6 +64,29 @@ def ensure_maa_dir(cfg, server):
         SERVER_NAMES[_other_server(server)], target)
 
 
+def _signal_without_window(current, signal_bat):
+    """把本项目旧的结束脚本写法升级为 MAA 的 -noWindow 形式。
+
+    只认「裸路径」或「双引号包住同一路径」两种旧写法；自定义脚本、其他目录
+    的同名脚本一律不动，避免覆盖用户配置。已有附加参数会保留。
+    """
+    raw = str(current or "").strip()
+    expected = str(signal_bat)
+    if raw == expected:
+        rest = ""
+    elif raw.startswith('"%s"' % expected):
+        rest = raw[len(expected) + 2:].strip()
+    else:
+        return None
+    parts = rest.split()
+    if "-noWindow" in parts:
+        return raw
+    command = '"%s"' % expected
+    if rest:
+        command += " " + rest
+    return command + " -noWindow"
+
+
 def _fix_scheme(conf, adb, device, signal, server, name, label, changes):
     """按服务器修正单个方案（Default 或当前方案）的连接与任务设置。"""
     gui = conf.setdefault("Gui", {})
@@ -81,7 +104,7 @@ def _fix_scheme(conf, adb, device, signal, server, name, label, changes):
         changes.append("客户端类型(%s)%s" % (name, label))
     if str(rt.get("PostRunScript", "")) != signal:
         rt["PostRunScript"] = signal
-        changes.append("结束脚本 signal_done.bat" + label)
+        changes.append("结束脚本（无窗口）" + label)
 
     su = gui.setdefault("StartUpSettings", {})
     if su.get("RunDirectly") is not True:
@@ -123,7 +146,10 @@ def apply_server_config(cfg, server):
     adb = str(paths.get("adb", ""))
     device = str(paths.get("device", "127.0.0.1:16384"))
     default_scripts = Path(__file__).resolve().parents[2] / "scripts"
-    signal = str(Path(paths.get("script_dir") or default_scripts) / "signal_done.bat")
+    signal_bat = Path(paths.get("script_dir") or default_scripts) / "signal_done.bat"
+    # MAA 只把双引号开头的字符串拆成「文件 + 参数」；-noWindow 会设置
+    # CreateNoWindow=true 并移除该参数，避免结束回调的 bat/pwsh 黑框闪现。
+    signal = '"%s" -noWindow' % signal_bat
 
     try:
         data = _read_json(gui_new)
@@ -147,6 +173,21 @@ def apply_server_config(cfg, server):
     if isinstance(default_conf, dict) and default_conf is not conf:
         _fix_scheme(default_conf, adb, device, signal, server, name,
                     "（Default 方案）", changes)
+
+    # 官服/B服各账号与收菜都是独立方案；只改 Current + Default 会留下旧回调，
+    # 切到那些方案时结束任务仍会闪黑框。这里只升级本项目 signal_done.bat 的
+    # 写法，不碰各方案自己的客户端类型、任务开关等配置。
+    for scheme_name, scheme in cfgs.items():
+        if not isinstance(scheme, dict):
+            continue
+        scheme_gui = scheme.get("Gui")
+        rt = scheme_gui.get("RuntimeSettings") if isinstance(scheme_gui, dict) else None
+        if not isinstance(rt, dict):
+            continue
+        upgraded = _signal_without_window(rt.get("PostRunScript", ""), signal_bat)
+        if upgraded is not None and upgraded != rt.get("PostRunScript"):
+            rt["PostRunScript"] = upgraded
+            changes.append("结束脚本（无窗口）（%s 方案）" % scheme_name)
 
     try:
         _write_json(gui_new, data)

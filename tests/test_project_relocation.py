@@ -2,7 +2,6 @@
 import copy
 import json
 import os
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -98,22 +97,26 @@ class ProjectRelocationTest(unittest.TestCase):
                 if runner._proc_ref and runner._proc_ref[1]:
                     runner._proc_ref[1].close()
 
-    @unittest.skipUnless(sys.platform == "win32", "Windows batch launcher")
-    def test_bilibili_launcher_uses_its_own_folder_from_another_cwd(self):
-        source = ROOT / "scripts" / "switch_to_B服.bat"
-        text = source.read_text(encoding="utf-8-sig")
-        # 安全前置：旧入口会触发真实切号，禁止在此断言通过前执行它。
-        self.assertNotRegex(text, r"(?i)[a-z]:[\\/].*\.ps1")
-        self.assertTrue("%~dp0" in text or "%~dpn0" in text)
-        target = self.new / "scripts" / source.name
-        shutil.copyfile(source, target)
-        target.with_suffix(".ps1").write_text(
-            "[IO.File]::WriteAllText($env:TEST_LAUNCH_RESULT, $PSCommandPath)\nexit 23\n",
+class InstallerLauncherTest(unittest.TestCase):
+    def test_desktop_shortcut_starts_pythonw_without_console(self):
+        """快捷方式不得再指向批处理，否则每次打开必闪 cmd 黑框。"""
+        source = (ROOT / "build" / "installer" / "install.ps1").read_text(
             encoding="utf-8")
-        marker = self.base / "result.txt"
-        result = subprocess.run(
-            [os.environ.get("COMSPEC", "cmd.exe"), "/d", "/c", str(target)],
-            cwd=self.base, env=dict(os.environ, TEST_LAUNCH_RESULT=str(marker)),
-            capture_output=True, timeout=20, creationflags=CREATE_NO_WINDOW)
-        self.assertEqual(result.returncode, 23, result.stderr.decode("utf-8", "replace"))
-        self.assertEqual(Path(marker.read_text(encoding="utf-8")), target.with_suffix(".ps1"))
+        self.assertIn("$lnk.TargetPath = $desktopPyw", source)
+        self.assertIn(
+            "$lnk.Arguments = '\"{0}\"' -f (Join-Path $target \"gui\\main.py\")",
+            source)
+        self.assertIn('$desktopPyw = Join-Path $target "gui\\.venv\\Scripts\\pythonw.exe"',
+                      source)
+        self.assertNotIn("启动控制台.bat", source)
+        self.assertNotIn("启动挂机.bat", source)
+
+    def test_manual_console_launchers_are_removed(self):
+        """只允许控制台发起任务；手动 bat 已移除，避免任何黑框入口。"""
+        for name in ("启动控制台.bat", "启动挂机.bat",
+                     "scripts/启动挂机.bat", "scripts/switch_to_B服.bat"):
+            self.assertFalse((ROOT / name).exists(), name)
+        install = (ROOT / "build" / "installer" / "install.ps1").read_text(
+            encoding="utf-8")
+        self.assertNotIn('"启动挂机.bat"', install)
+        self.assertNotIn('"启动控制台.bat"', install)

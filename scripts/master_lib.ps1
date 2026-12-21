@@ -83,6 +83,19 @@ $logFile = Join-Path $scriptDir "master_log.txt"
 # MAA 无进展判超时（秒）：该账号这段时间内没有任何战斗/任务推进才放弃；
 # 正常打关（一直有进战斗/结算心跳）不再受单号总时长限制。
 $maaStallTimeoutSec = 180
+# 原地打转判失败（2026-11-24 事故）：MuMu 画面冻结后 MAA 每秒仍在写 SubTask 回调，
+# 「无新回调」的停滞判定被完全骗过，连点同一个入口 15127 次、整轮永不收尾。
+# 改按 MAA 自己的 exec_times 累计次数判定：按 action 分点击类 200 次 / 等待类 600 次
+# （正常峰值 93 次来自 LoadingIcon 加载、90 次来自 PRTS1 每 5 秒的战斗开始轮询）。
+$maaRepeatLimit = 200
+$maaRepeatWaitLimit = 600
+# 单账号 MAA 硬上限（秒）：进程活着 + 日志持续刷新但永远跑不完时，到点强制判失败，
+# 保证重试与收尾（关模拟器/关机）一定执行。正常一个号 16-17 分钟，45 分钟是 2.7 倍余量。
+$maaHardLimitSec = 45 * 60
+# 整轮总时长上限（秒）：全部账号 + 失败重试的总预算，到点后不再启动新账号并强制收尾。
+# 正常一轮约 70-80 分钟（4 号 × 18 分钟），含全量重试最坏约 150 分钟；180 分钟是兜底，
+# 防止「每号都慢一点」叠加成整轮拖到天亮（2026-11-24 事故的最坏推演是 6 小时）。
+$maaRoundLimitSec = 180 * 60
 # 失败重试等待（秒）：部分账号失败时，全部号跑完后等待该秒数再对失败号重试一遍；
 # 全部号都失败视为系统性问题（模拟器/ADB/网络/游戏维护），不重试直接收尾。
 $retryFailedDelaySec = 60
@@ -135,6 +148,23 @@ if ($config) {
     if ($null -ne $config.timeouts -and $null -ne $config.timeouts.maa_min) {
         # 键名沿用 maa_min（GUI「运行设置」同键），语义为"无进展判超时分钟数"
         $maaStallTimeoutSec = [int]$config.timeouts.maa_min * 60
+    }
+    # 以下三个键默认不在 GUI 里暴露，手改 config.json 可调；缺省/非法值保持内置默认
+    if ($null -ne $config.timeouts -and $null -ne $config.timeouts.maa_repeat_max -and
+        [int]$config.timeouts.maa_repeat_max -gt 0) {
+        $maaRepeatLimit = [int]$config.timeouts.maa_repeat_max
+    }
+    if ($null -ne $config.timeouts -and $null -ne $config.timeouts.maa_repeat_wait_max -and
+        [int]$config.timeouts.maa_repeat_wait_max -gt 0) {
+        $maaRepeatWaitLimit = [int]$config.timeouts.maa_repeat_wait_max
+    }
+    if ($null -ne $config.timeouts -and $null -ne $config.timeouts.maa_hard_max_min -and
+        [int]$config.timeouts.maa_hard_max_min -gt 0) {
+        $maaHardLimitSec = [int]$config.timeouts.maa_hard_max_min * 60
+    }
+    if ($null -ne $config.timeouts -and $null -ne $config.timeouts.round_max_min -and
+        [int]$config.timeouts.round_max_min -gt 0) {
+        $maaRoundLimitSec = [int]$config.timeouts.round_max_min * 60
     }
     if ($null -ne $config.timeouts -and $null -ne $config.timeouts.launch_wait_sec) {
         $mumuLaunchTimeoutSec = [int]$config.timeouts.launch_wait_sec

@@ -601,7 +601,7 @@ class SettingsPage(QWidget):
             "配置%s MAA" % name,
             "将检查并修正 %s MAA 的关键配置：\n\n"
             "· 客户端类型（%s）\n· ADB 路径与地址\n"
-            "· RunDirectly（直接运行）\n· 结束脚本 signal_done.bat\n"
+            "· RunDirectly（直接运行）\n· 结束脚本（无窗口）\n"
             "· 启用常用任务\n\n"
             "若该服 MAA 目录不存在，会自动从另一服复制一份再修正（可能耗时较久，"
             "期间请勿关闭窗口）。\n修改前会先备份原配置文件。确定继续吗？" % (name, client),

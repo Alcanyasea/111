@@ -1,5 +1,7 @@
 @echo off
 rem MAA task-finished callback: run signal_done.ps1 from this folder.
+rem MAA setting must be: "full\path\signal_done.bat" -noWindow
+rem The quotes let MAA parse arguments; -noWindow maps to CreateNoWindow=true.
 rem Probe PowerShell 7 explicitly (same reason as the launcher: bare pwsh.exe
 rem is not resolved under Task Scheduler / Store execution alias). Bundled
 rem portable pwsh in the installer wins, then MSI install, alias, PATH.

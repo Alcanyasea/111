@@ -17,6 +17,8 @@ config.json.daily.bak
 # ADB 地址同步时生成的备份/临时文件（adb_sync.ps1 Write-JsonWithBackup）
 config.json.adb.bak
 config.json.adb.tmp
+# 远程控制每次保存前的配置备份（含账号信息，勿提交）
+config.json.remote-bak-*
 
 # Game account data (contains login tokens/UIDs)
 scripts/accounts/
@@ -27,6 +29,11 @@ scripts/debug/
 scripts/master_log.txt
 scripts/maa_done.signal
 scripts/operbox_export.log
+
+# 运行中的一次性状态（GUI 与 master.ps1 之间传递，勿提交）
+scripts/run_state.json
+scripts/shutdown_override.json
+scripts/shutdown_override.json.tmp
 
 # Operator roster exports (generated data)
 exports/
@@ -44,6 +51,7 @@ gui/console.lock
 scripts/master.lock.tmp
 scripts/skip_once.json
 scripts/skip_once.json.bak
+scripts/skip_once.json.bak-*
 scripts/skip_once.*.tmp
 scripts/switch_output.tmp
 scripts/switch_error.tmp
